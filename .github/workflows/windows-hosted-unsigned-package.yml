@@ -1,6 +1,27 @@
 name: Package Desktop · Windows · x64 · hosted unsigned
 
 on:
+  pull_request:
+    types: [closed]
+    branches:
+      - master
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: '打包源码分支或 commit；默认 master'
+        type: string
+        default: master
+        required: false
+      build_version:
+        description: '可选构建版本；留空使用源码产品版本'
+        type: string
+        default: ''
+        required: false
+      signing:
+        description: '只能是 unsigned；禁止由 GitHub-hosted job 请求签名'
+        type: string
+        default: unsigned
+        required: false
   workflow_call:
     inputs:
       source_ref:
@@ -26,6 +47,7 @@ concurrency:
 
 jobs:
   package:
+    if: github.event_name != 'pull_request' || github.event.pull_request.merged == true
     runs-on: windows-2025
     timeout-minutes: 120
     defaults:
@@ -33,18 +55,18 @@ jobs:
         shell: pwsh
     env:
       DSH_TELEMETRY_DISABLED: '1'
-      PACKAGE_SOURCE_REF: ${{ inputs.source_ref }}
+      PACKAGE_SOURCE_REF: ${{ inputs.source_ref || github.event.pull_request.merge_commit_sha || 'master' }}
     steps:
       - name: Reject signing or publication requests
         env:
-          PACKAGE_SIGNING: ${{ inputs.signing }}
+          PACKAGE_SIGNING: ${{ inputs.signing || 'unsigned' }}
         run: |
           if ($env:PACKAGE_SIGNING -ne 'unsigned') { throw 'Hosted packaging only accepts unsigned installers' }
       - uses: actions/checkout@v7.0.1
         id: checkout
         with:
           persist-credentials: false
-          ref: ${{ inputs.source_ref }}
+          ref: ${{ inputs.source_ref || github.event.pull_request.merge_commit_sha || 'master' }}
       - uses: pnpm/action-setup@v5.0.0
         with:
           dest: ${{ runner.temp }}/setup-pnpm-${{ github.run_id }}-${{ github.run_attempt }}
@@ -56,7 +78,7 @@ jobs:
       - name: Resolve build version
         id: settings
         env:
-          PACKAGE_BUILD_VERSION: ${{ inputs.build_version }}
+          PACKAGE_BUILD_VERSION: ${{ inputs.build_version || '' }}
         run: |
           $product = (Get-Content package.json -Raw | ConvertFrom-Json).version
           $version = $env:PACKAGE_BUILD_VERSION.Trim()
