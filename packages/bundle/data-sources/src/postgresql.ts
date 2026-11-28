@@ -2,7 +2,7 @@
 import net from 'node:net'
 import tls from 'node:tls'
 import { readFile } from 'node:fs/promises'
-import { createHash } from 'node:crypto'
+import { createHash, createHmac, pbkdf2Sync, randomBytes } from 'node:crypto'
 import type { ConnectorRequest, ReadConnector } from './supervisor.ts'
 import type { ReadResult } from './types.ts'
 import { connectSocket } from './proxy.ts'
@@ -64,6 +64,7 @@ export class PostgreSqlConnector implements ReadConnector {
     let buffer = Buffer.alloc(0)
     let ready = false
     let querySent = false
+    let scramState: { clientNonce: string; clientFirstBare: string; saltedPassword?: Buffer; authMessage?: string } | undefined
     const statementTimeout = request.source.connection?.statementTimeoutMs ?? timeout
     let columns: string[] = []
     const rows: unknown[][] = []
@@ -84,7 +85,86 @@ export class PostgreSqlConnector implements ReadConnector {
           transport.destroy(); reject(new Error('data-sources: PostgreSQL protocol message exceeds the memory limit')); return
         }
         buffer = Buffer.concat([buffer, data]); while (buffer.length >= 5) { const type = String.fromCharCode(buffer[0]!); const len = buffer.readUInt32BE(1); if (len < 4 || len > MAX_PROTOCOL_MESSAGE_BYTES + 4) { transport.destroy(); reject(new Error('data-sources: PostgreSQL protocol message exceeds the memory limit')); return } if (buffer.length < len + 1) return; const body = buffer.subarray(5, len + 1); buffer = buffer.subarray(len + 1)
-          if (type === 'R') { const code = body.readUInt32BE(0); if (code === 0) continue; if (code === 3 && credential.password) transport.write(message('p', cstring(credential.password))); else if (code === 5 && credential.password) { const salt = body.subarray(4, 8); const inner = createHash('md5').update(`${credential.password}${credential.username}`).digest('hex'); const value = `md5${createHash('md5').update(Buffer.concat([Buffer.from(inner), salt])).digest('hex')}`; transport.write(message('p', cstring(value))) } else reject(new Error('data-sources: PostgreSQL authentication method is unsupported'))
+          if (type === 'R') {
+            const code = body.readUInt32BE(0)
+            if (code === 0) continue
+            if (code === 3 && credential.password) {
+              transport.write(message('p', cstring(credential.password)))
+            } else if (code === 5 && credential.password) {
+              const salt = body.subarray(4, 8)
+              const inner = createHash('md5').update(`${credential.password}${credential.username}`).digest('hex')
+              const value = `md5${createHash('md5').update(Buffer.concat([Buffer.from(inner), salt])).digest('hex')}`
+              transport.write(message('p', cstring(value)))
+            } else if (code === 10) {
+              if (!credential.password) {
+                reject(new Error('data-sources: PostgreSQL password is required for SCRAM-SHA-256 authentication'))
+                return
+              }
+              const mechanisms = body.subarray(4).toString('utf8').split('\0')
+              if (!mechanisms.includes('SCRAM-SHA-256')) {
+                reject(new Error(`data-sources: PostgreSQL authentication method is unsupported: ${mechanisms.filter(Boolean).join(', ')}`))
+                return
+              }
+              const clientNonce = randomBytes(18).toString('base64').replace(/[^a-zA-Z0-9]/g, 'x')
+              const username = credential.username.replace(/=/g, '=3D').replace(/,/g, '=2C')
+              const clientFirstBare = `n=${username},r=${clientNonce}`
+              const clientFirstMessage = `n,,${clientFirstBare}`
+              scramState = { clientNonce, clientFirstBare }
+              const mechName = cstring('SCRAM-SHA-256')
+              const initialData = Buffer.from(clientFirstMessage, 'utf8')
+              const lenBuf = Buffer.alloc(4)
+              lenBuf.writeInt32BE(initialData.length, 0)
+              transport.write(message('p', Buffer.concat([mechName, lenBuf, initialData])))
+            } else if (code === 11) {
+              if (!scramState || !credential.password) {
+                reject(new Error(!scramState ? 'data-sources: unexpected SASL continue without initial request' : 'data-sources: PostgreSQL password is required for SCRAM-SHA-256 authentication'))
+                return
+              }
+              const serverFirstMessage = body.subarray(4).toString('utf8')
+              const parts: Record<string, string> = {}
+              for (const item of serverFirstMessage.split(',')) {
+                const eq = item.indexOf('=')
+                if (eq > 0) parts[item.slice(0, eq)] = item.slice(eq + 1)
+              }
+              const serverNonce = parts.r
+              const saltStr = parts.s
+              const iterStr = parts.i
+              if (!serverNonce || !saltStr || !iterStr || !serverNonce.startsWith(scramState.clientNonce)) {
+                reject(new Error('data-sources: invalid SCRAM-SHA-256 server first message'))
+                return
+              }
+              const salt = Buffer.from(saltStr, 'base64')
+              const iterations = parseInt(iterStr, 10)
+              const clientFinalWithoutProof = `c=biws,r=${serverNonce}`
+              const authMessage = `${scramState.clientFirstBare},${serverFirstMessage},${clientFinalWithoutProof}`
+              const saltedPassword = pbkdf2Sync(credential.password, salt, iterations, 32, 'sha256')
+              scramState.saltedPassword = saltedPassword
+              scramState.authMessage = authMessage
+
+              const clientKey = createHmac('sha256', saltedPassword).update('Client Key').digest()
+              const storedKey = createHash('sha256').update(clientKey).digest()
+              const clientSignature = createHmac('sha256', storedKey).update(authMessage).digest()
+              const clientProof = Buffer.alloc(32)
+              for (let j = 0; j < 32; j++) {
+                clientProof[j] = clientKey[j]! ^ clientSignature[j]!
+              }
+              const clientFinalMessage = `${clientFinalWithoutProof},p=${clientProof.toString('base64')}`
+              transport.write(message('p', Buffer.from(clientFinalMessage, 'utf8')))
+            } else if (code === 12) {
+              if (!scramState?.saltedPassword || !scramState.authMessage) {
+                reject(new Error('data-sources: unexpected SASL final without previous state'))
+                return
+              }
+              const serverFinalMessage = body.subarray(4).toString('utf8')
+              const serverKey = createHmac('sha256', scramState.saltedPassword).update('Server Key').digest()
+              const expectedSignature = createHmac('sha256', serverKey).update(scramState.authMessage).digest().toString('base64')
+              if (serverFinalMessage !== `v=${expectedSignature}`) {
+                reject(new Error('data-sources: PostgreSQL server SASL signature mismatch'))
+                return
+              }
+            } else {
+              reject(new Error(`data-sources: PostgreSQL authentication method is unsupported: code ${code}`))
+            }
           } else if (type === 'Z') {
             if (!ready) {
               ready = true
