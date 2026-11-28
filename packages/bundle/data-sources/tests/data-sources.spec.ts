@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import { createConnection, createServer } from 'node:net'
 import { createServer as createHttpServer } from 'node:http'
 import https from 'node:https'
+import { createHash, createHmac, pbkdf2Sync } from 'node:crypto'
 import { describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { executeToolFixture } from '@deepseek-ai/dsh-tool-testkit'
@@ -972,5 +973,155 @@ describe('read-only data source supervisor', () => {
       // @ts-expect-error test invalid accessMode
       policy: { ...base.policy, accessMode: 'invalid' },
     })).toThrow("must be 'ro' or 'rw'")
+  })
+
+  it('authenticates with PostgreSQL server using SCRAM-SHA-256 SASL', async () => {
+    const password = 'test-secret-password'
+    const salt = Buffer.from('somerandomsalt123')
+    const iterations = 4096
+    const serverNoncePart = 'servernoncexyz'
+
+    const server = createServer((socket) => {
+      let state = 'init'
+      let clientFirstBare = ''
+      let serverFirstMessage = ''
+
+      socket.on('data', (data) => {
+        if (state === 'init') {
+          state = 'sasl_initial'
+          const body = Buffer.concat([
+            Buffer.from([0, 0, 0, 10]),
+            Buffer.from('SCRAM-SHA-256\0\0', 'utf8'),
+          ])
+          const header = Buffer.alloc(5)
+          header[0] = 'R'.charCodeAt(0)
+          header.writeUInt32BE(body.length + 4, 1)
+          socket.write(Buffer.concat([header, body]))
+        } else if (state === 'sasl_initial') {
+          expect(String.fromCharCode(data[0]!)).toBe('p')
+          const len = data.readUInt32BE(1)
+          const body = data.subarray(5, len + 1)
+          const nullIdx = body.indexOf(0)
+          const mech = body.subarray(0, nullIdx).toString('utf8')
+          expect(mech).toBe('SCRAM-SHA-256')
+          const initLen = body.readInt32BE(nullIdx + 1)
+          const clientFirstMessage = body.subarray(nullIdx + 5, nullIdx + 5 + initLen).toString('utf8')
+          expect(clientFirstMessage).toMatch(/^n,,n=fixture,r=/)
+          clientFirstBare = clientFirstMessage.slice(3)
+          const clientNonce = clientFirstBare.split(',')[1]!.slice(2)
+
+          const fullNonce = `${clientNonce}${serverNoncePart}`
+          serverFirstMessage = `r=${fullNonce},s=${salt.toString('base64')},i=${iterations}`
+
+          state = 'sasl_continue'
+          const respBody = Buffer.concat([
+            Buffer.from([0, 0, 0, 11]),
+            Buffer.from(serverFirstMessage, 'utf8'),
+          ])
+          const header = Buffer.alloc(5)
+          header[0] = 'R'.charCodeAt(0)
+          header.writeUInt32BE(respBody.length + 4, 1)
+          socket.write(Buffer.concat([header, respBody]))
+        } else if (state === 'sasl_continue') {
+          expect(String.fromCharCode(data[0]!)).toBe('p')
+          const len = data.readUInt32BE(1)
+          const clientFinalMessage = data.subarray(5, len + 1).toString('utf8')
+          const parts: Record<string, string> = {}
+          for (const item of clientFinalMessage.split(',')) {
+            const eq = item.indexOf('=')
+            if (eq > 0) parts[item.slice(0, eq)] = item.slice(eq + 1)
+          }
+          const clientFinalWithoutProof = `c=biws,r=${parts.r}`
+          const authMessage = `${clientFirstBare},${serverFirstMessage},${clientFinalWithoutProof}`
+
+          const saltedPassword = pbkdf2Sync(password, salt, iterations, 32, 'sha256')
+          const clientKey = createHmac('sha256', saltedPassword).update('Client Key').digest()
+          const storedKey = createHash('sha256').update(clientKey).digest()
+          const clientSignature = createHmac('sha256', storedKey).update(authMessage).digest()
+          const clientProof = Buffer.from(parts.p!, 'base64')
+          const recoveredClientKey = Buffer.alloc(32)
+          for (let i = 0; i < 32; i++) {
+            recoveredClientKey[i] = clientProof[i]! ^ clientSignature[i]!
+          }
+          const recoveredStoredKey = createHash('sha256').update(recoveredClientKey).digest()
+          expect(recoveredStoredKey.equals(storedKey)).toBe(true)
+
+          const serverKey = createHmac('sha256', saltedPassword).update('Server Key').digest()
+          const serverSignature = createHmac('sha256', serverKey).update(authMessage).digest().toString('base64')
+
+          state = 'ready'
+          const finalBody = Buffer.concat([
+            Buffer.from([0, 0, 0, 12]),
+            Buffer.from(`v=${serverSignature}`, 'utf8'),
+          ])
+          const finalHeader = Buffer.alloc(5)
+          finalHeader[0] = 'R'.charCodeAt(0)
+          finalHeader.writeUInt32BE(finalBody.length + 4, 1)
+
+          const okHeader = Buffer.alloc(9)
+          okHeader[0] = 'R'.charCodeAt(0)
+          okHeader.writeUInt32BE(8, 1)
+          okHeader.writeUInt32BE(0, 5)
+
+          const readyHeader = Buffer.alloc(6)
+          readyHeader[0] = 'Z'.charCodeAt(0)
+          readyHeader.writeUInt32BE(5, 1)
+          readyHeader[5] = 'I'.charCodeAt(0)
+
+          socket.write(Buffer.concat([finalHeader, finalBody, okHeader, readyHeader]))
+        } else if (state === 'ready') {
+          const type = String.fromCharCode(data[0]!)
+          if (type === 'Q') {
+            const readyHeader = Buffer.alloc(6)
+            readyHeader[0] = 'Z'.charCodeAt(0)
+            readyHeader.writeUInt32BE(5, 1)
+            readyHeader[5] = 'I'.charCodeAt(0)
+            socket.write(readyHeader)
+          }
+        }
+      })
+    })
+
+    const port = await listen(server)
+    try {
+      const postgres: SourceConfig = {
+        ...source('postgresql'),
+        connection: { host: '127.0.0.1', port, database: 'fixture', timeoutMs: 2_000 },
+      }
+      await expect(new PostgreSqlConnector().probe({
+        source: postgres,
+        credential: JSON.stringify({ username: 'fixture', password }),
+      })).resolves.toBeUndefined()
+    } finally {
+      await new Promise<void>((resolve, reject) => server.close(error => error === undefined ? resolve() : reject(error)))
+    }
+  })
+
+  it('rejects PostgreSQL connection when SCRAM-SHA-256 authentication requires password but none is provided', async () => {
+    const server = createServer((socket) => {
+      socket.once('data', () => {
+        const body = Buffer.concat([
+          Buffer.from([0, 0, 0, 10]),
+          Buffer.from('SCRAM-SHA-256\0\0', 'utf8'),
+        ])
+        const header = Buffer.alloc(5)
+        header[0] = 'R'.charCodeAt(0)
+        header.writeUInt32BE(body.length + 4, 1)
+        socket.write(Buffer.concat([header, body]))
+      })
+    })
+    const port = await listen(server)
+    try {
+      const postgres: SourceConfig = {
+        ...source('postgresql'),
+        connection: { host: '127.0.0.1', port, database: 'fixture', timeoutMs: 1_000 },
+      }
+      await expect(new PostgreSqlConnector().probe({
+        source: postgres,
+        credential: JSON.stringify({ username: 'fixture' }),
+      })).rejects.toThrow('password is required for SCRAM-SHA-256')
+    } finally {
+      await new Promise<void>((resolve, reject) => server.close(error => error === undefined ? resolve() : reject(error)))
+    }
   })
 })
