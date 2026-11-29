@@ -21,13 +21,7 @@
     "src/sftp.ts",
     "src/supervisor.ts",
     "src/types.ts",
-    "src/webdav.ts",
-    "src/artifacts/index.ts",
-    "src/artifacts/types.ts",
-    "src/artifacts/store.ts",
-    "src/artifacts/datasource-bridge.ts",
-    "src/artifacts/runtime-contract.ts",
-    "src/artifacts/tools.ts"
+    "src/webdav.ts"
   ],
   "references": [
     { "path": "../../../vendor/cordis" },
