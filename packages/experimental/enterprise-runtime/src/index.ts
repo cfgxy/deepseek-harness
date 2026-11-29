@@ -7,6 +7,12 @@ import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import { join, relative, resolve } from 'node:path'
 import yauzl from 'yauzl'
+import {
+  ArtifactStore,
+  ArtifactDataSourceBridge,
+  registerArtifactTools,
+  wrapHtmlWithGrow,
+} from './artifacts/index.ts'
 
 /** Public manifest accepted from a second-level enterprise ZIP. */
 export interface RuntimeManifest {
@@ -80,6 +86,8 @@ export class EnterpriseRuntimeService extends Service {
   private readonly limits: Required<Omit<Config, 'storageDir'>>
   private inventory: Inventory = { packages: {} }
   private readonly active = new Map<string, ActiveCapability>()
+  public readonly artifacts: ArtifactStore
+  public readonly dataSourceBridge: ArtifactDataSourceBridge
 
   constructor(ctx: Context, config: Config) {
     super(ctx, 'enterpriseRuntime')
@@ -89,6 +97,14 @@ export class EnterpriseRuntimeService extends Service {
       maxFiles: config.maxFiles ?? 32,
       maxUnpackedBytes: config.maxUnpackedBytes ?? 10 * 1024 * 1024,
     }
+    this.artifacts = new ArtifactStore(join(this.root, 'artifacts'))
+    this.dataSourceBridge = new ArtifactDataSourceBridge(undefined, this.artifacts)
+
+    ctx.effect(() => {
+      const unregister = registerArtifactTools(ctx, this.artifacts, this.dataSourceBridge)
+      return () => unregister()
+    }, 'enterprise-runtime: register artifact tools')
+
     ctx.effect(() => () => {
       for (const active of this.active.values()) active.dispose()
       this.active.clear()
@@ -219,6 +235,17 @@ export class EnterpriseRuntimeService extends Service {
     await writeFile(temp, JSON.stringify(this.inventory), 'utf8')
     await rename(temp, join(this.root, 'inventory.json'))
   }
+
+  /** Render an artifact index.html wrapped with the sandboxed window.grow runtime contract. */
+  async renderArtifact(id: string, versionNumber?: number): Promise<string> {
+    const { version } = await this.artifacts.getVersion(id, versionNumber)
+    const buf = await this.artifacts.readFile(id, version.n, 'index.html')
+    return wrapHtmlWithGrow(buf.toString('utf8'), {
+      artifactId: id,
+      version: version.n,
+      capabilities: version.capabilities,
+    })
+  }
 }
 
 declare module '@deepseek-ai/cordis' {
@@ -296,3 +323,4 @@ function readZip(zip: Uint8Array, limits: Required<Omit<Config, 'storageDir'>>):
 }
 
 export default EnterpriseRuntimeService
+export * from './artifacts/index.ts'
