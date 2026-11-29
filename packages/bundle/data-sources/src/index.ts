@@ -28,6 +28,13 @@ import type {
 } from './api.ts'
 import { checkEnvironment, installEnvironment, resolveUvPath } from './env-installer.ts'
 import type { ReadRequest, SourceConfig } from './types.ts'
+import {
+  ArtifactDataSourceBridge,
+  ArtifactStore,
+  registerArtifactTools,
+} from './artifacts/index.ts'
+
+export * from './artifacts/index.ts'
 
 export const name = 'data-sources'
 export const inject = ['tools', 'credentials']
@@ -373,14 +380,23 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   }
 
   const remote = new DataSourcesRemote(ctx, supervisor, envDelegate)
-  const onVolatileUpdate = ctx.on as unknown as (event: 'loader/volatile-update', listener: () => void) => void
+  const dshHome = process.env.DSH_HOME || (process.platform === 'win32'
+    ? join(process.env.USERPROFILE || 'C:\\Users\\Default', '.dsh')
+    : join(process.env.HOME || '/root', '.dsh'))
+  const artifactsDir = process.env.DSH_ARTIFACTS_DIR || join(dshHome, 'artifacts')
+  const artifactStore = new ArtifactStore(artifactsDir)
+  const artifactBridge = new ArtifactDataSourceBridge(supervisor, artifactStore)
+
+  const onVolatileUpdate = ctx.on.bind(ctx) as unknown as (event: 'loader/volatile-update', listener: () => void) => void
   onVolatileUpdate('loader/volatile-update', () => {
     try {
       supervisor = createSupervisor()
       remote.replaceSupervisor(supervisor)
+      artifactBridge.replaceSupervisor(supervisor)
     } catch (error) { ctx.logger.warn('data-sources: rejected live source configuration update: %o', error) }
   })
   applyDataSourceTools(ctx, () => supervisor)
+  registerArtifactTools(ctx, () => artifactStore, () => artifactBridge)
 
   ctx.effect(function* () {
     child = ctx.plugin(McpClient, McpClient.Config({
